@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "mm.collab",
+  "name": "Collab",
+  "version": "1.1.0",
+  "author": "mm",
+  "description": "Share one app with a colleague on the LAN by code and watch it on workspace 5",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Collab",
+    "description": "Screen-share one app without giving up your own cursor",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

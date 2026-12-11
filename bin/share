@@ -1,0 +1,279 @@
+#!/bin/bash
+# share — Collab: let a colleague use one app on this machine over the LAN without
+# touching your own cursor, keyboard focus or clipboard.
+#
+# The app runs on a private headless sway screen (its own seat) inside a bubblewrap
+# sandbox that sees only the folders you allow. You watch it live on workspace 5.
+# Your colleague reaches it through collabd with this session's 6-digit code (you
+# accept the request), or with your 9-digit ID and access password.
+#
+#   share                         pick an app and folders from menus, then start
+#   share start [opts] -- CMD...  start sharing CMD
+#       --rw DIR                  let the app read and write DIR (repeatable)
+#       --ro DIR                  let the app read DIR (repeatable)
+#       --size WxH                shared screen size (default 1920x1080)
+#   share start-last              share the last app again, with the same folders
+#   share stop                    end the session
+#   share status                  show your ID, the session code and who is connected
+#   share control | watch         your workspace-5 view: take control / view only
+#   share toggle-control          switch between the two
+#   share connect [CODE]          connect to a colleague's session code or ID
+#   share password                set the password for ID + password access
+#   share access on|off|toggle    allow or refuse ID + password access
+set -euo pipefail
+
+WS=5
+DATA="$HOME/.local/share/collab"
+CONF="$HOME/.config/collab"
+RUN="${XDG_RUNTIME_DIR:-/run/user/$UID}/collab"
+COLLABD="$(dirname "$(readlink -f "$0")")/collabd"
+
+die() { echo "share: $*" >&2; notify-send -u critical "Collab" "$*" 2>/dev/null || true; exit 1; }
+running() { [[ -f $RUN/pid ]] && kill -0 "$(cat "$RUN/pid")" 2>/dev/null; }
+bar_refresh() { omarchy-shell -q mm.collab refresh >/dev/null 2>&1 || true; }
+pretty() { sed -E 's/([0-9]{3})/\1 /g; s/ $//' <<<"$1"; }
+ensure_daemon() { systemctl --user is-active -q collabd 2>/dev/null || systemctl --user start collabd 2>/dev/null || true; }
+focus_ws() { hyprctl dispatch "hl.dsp.focus({ workspace = \"$WS\" })" >/dev/null; }
+
+start_viewer() { # $1 = 1 view-only, 0 control
+  [[ -f $RUN/viewer.pid ]] && kill "$(cat "$RUN/viewer.pid")" 2>/dev/null || true
+  echo "$1" >"$RUN/viewonly"
+  setsid -f bash -c 'echo $$ >"$1/viewer.pid"; exec vncviewer -ViewOnly="$2" -RemoteResize=0 \
+    -FullscreenSystemKeys=0 -SecurityTypes=None "$1/local.vnc" >"$1/viewer.log" 2>&1' _ "$RUN" "$1"
+  bar_refresh
+}
+
+cmd_status() {
+  "$COLLABD" status
+  running || exit 1
+}
+
+cmd_stop() {
+  running || { echo "Not sharing."; return 0; }
+  kill -TERM "$(cat "$RUN/pid")"
+  for _ in $(seq 50); do running || break; sleep 0.1; done
+  echo "Sharing stopped."
+}
+
+cmd_viewer() {
+  running || die "not sharing"
+  case $1 in
+    control) start_viewer 0 ;;
+    watch) start_viewer 1 ;;
+    toggle) [[ $(cat "$RUN/viewonly" 2>/dev/null) == 1 ]] && start_viewer 0 || start_viewer 1 ;;
+  esac
+  [[ $(cat "$RUN/viewonly") == 1 ]] && m="Watching (view only)" || m="You have control too"
+  notify-send -t 2500 "Collab" "$m" 2>/dev/null || true
+}
+
+# Interactive: manage the running session, or pick an app and folders to share.
+cmd_pick() {
+  if running; then
+    local code choice
+    code=$(sed -n 's/^Code: *//p' "$RUN/info")
+    choice=$(omarchy-menu-select "Collab: sharing — code $code" \
+      "Watch on workspace $WS" "Take control / view only" "Copy code" "Stop sharing") || exit 0
+    case $choice in
+      Watch*) focus_ws ;;
+      Take*) cmd_viewer toggle ;;
+      Copy*) printf '%s' "${code// /}" | wl-copy && notify-send -t 2500 "Collab" "Code copied" ;;
+      Stop*) cmd_stop ;;
+    esac
+    exit 0
+  fi
+  local -A exec_of=()
+  local f n e labels=()
+  for f in /usr/share/applications/*.desktop "$HOME"/.local/share/applications/*.desktop; do
+    [[ -f $f ]] || continue
+    grep -qE '^(NoDisplay|Hidden)=true' "$f" && continue
+    grep -q '^Terminal=true' "$f" && continue
+    n=$(sed -n 's/^Name=//p' "$f" | head -1)
+    e=$(sed -n 's/^Exec=//p' "$f" | head -1 | sed -E 's/ %[a-zA-Z]//g')
+    [[ -n $n && -n $e && $e != *chrome-*-Default* ]] || continue
+    [[ -n ${exec_of[$n]:-} ]] && continue
+    exec_of[$n]=$e; labels+=("$n")
+  done
+  local app sorted=()
+  mapfile -t sorted < <(printf '%s\n' "${labels[@]}" | sort -f)
+  app=$(omarchy-menu-select "Share which app?" "${sorted[@]}") || exit 0
+  [[ -n $app ]] || exit 0
+
+  local dirs=() d
+  for d in "$HOME/Work"/* "$HOME"/{Documents,Downloads,Desktop,Pictures}; do [[ -d $d ]] && dirs+=("${d/#$HOME/\~}"); done
+  local picked
+  picked=$(omarchy-menu-select "Folders they may open (none = no files)" "${dirs[@]}" -- --multiple) || exit 0
+  local mode="rw"
+  if [[ $picked != "[]" && -n $picked ]]; then
+    mode=$(omarchy-menu-select "Folder access" "Read and write" "Read only") || exit 0
+    [[ $mode == "Read only" ]] && mode=ro || mode=rw
+  fi
+  local args=()
+  while IFS= read -r d; do
+    [[ -n $d ]] && args+=("--$mode" "${d/#\~/$HOME}")
+  done < <(python3 -Ic 'import json,sys; [print(x) for x in json.loads(sys.argv[1] or "[]")]' "$picked")
+  eval "set -- ${exec_of[$app]}"
+  exec "$0" start "${args[@]}" -- "$@"
+}
+
+cmd_start_last() {
+  [[ -s $CONF/last ]] || die "nothing shared yet — share an app once first"
+  local args=()
+  mapfile -d '' -t args <"$CONF/last"
+  exec "$0" start "${args[@]}"
+}
+
+cmd_start() {
+  local orig=("$@") size=1920x1080 rw=() ro=()
+  while (($#)); do
+    case $1 in
+      --rw) rw+=("$(realpath -e "$2")") || die "no such folder: $2"; shift 2 ;;
+      --ro) ro+=("$(realpath -e "$2")") || die "no such folder: $2"; shift 2 ;;
+      --size) size=$2; shift 2 ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+  (($#)) || die "usage: share start [--rw DIR] [--ro DIR] [--size WxH] -- COMMAND..."
+  running && die "already sharing — run 'share stop' first"
+  command -v "$1" >/dev/null || die "command not found: $1"
+  local d
+  for d in "${rw[@]}" "${ro[@]}"; do
+    [[ $d == "$HOME" || $d == / ]] && die "refusing to share all of $d — pick a subfolder"
+  done
+
+  rm -rf "$RUN"; mkdir -p -m 700 "$RUN" "$DATA" "$CONF"
+  printf '%s\0' "${orig[@]}" >"$CONF/last" # for `share start-last` (ID + password access)
+  local code=""
+  while ((${#code} < 6)); do code+=$(head -c 256 /dev/urandom | LC_ALL=C tr -dc '0-9'); done
+  code=${code:0:6}
+
+  # Hand off to a detached supervisor so the session outlives this terminal.
+  { declare -p size rw ro code; printf 'APP=(%s)\n' "$(printf '%q ' "$@")"; } >"$RUN/spec"
+  setsid -f "$0" _run >"$RUN/supervisor.log" 2>&1
+  for _ in $(seq 100); do [[ -f $RUN/info || -f $RUN/failed ]] && break; sleep 0.1; done
+  [[ -f $RUN/failed ]] && die "could not start: $(cat "$RUN/failed")"
+  [[ -f $RUN/info ]] || die "timed out starting (see $RUN/supervisor.log)"
+  ensure_daemon
+  cat "$RUN/info"
+  bar_refresh
+  printf '%s' "$code" | wl-copy 2>/dev/null || true
+  notify-send -t 15000 "Collab: sharing $(basename "$1")" \
+    "Session code  $(pretty "$code")  (copied)\nYour colleague enters it, you accept.\nWatch on workspace $WS" 2>/dev/null || true
+}
+
+# The supervisor: owns every process of one session and tears them all down.
+cmd_run() {
+  # shellcheck disable=SC1091
+  source "$RUN/spec"
+  local pids=()
+  cleanup() {
+    trap - EXIT TERM INT
+    [[ -f $RUN/viewer.pid ]] && kill "$(cat "$RUN/viewer.pid")" 2>/dev/null
+    for ((i = ${#pids[@]} - 1; i >= 0; i--)); do kill "${pids[i]}" 2>/dev/null; done
+    sleep 0.3; rm -rf "$RUN"
+    bar_refresh
+    notify-send -t 4000 "Collab" "Sharing ended" 2>/dev/null || true
+  }
+  fail() { echo "$*" >"$RUN/failed"; exit 1; }
+  trap cleanup EXIT
+  trap 'exit 0' TERM INT
+  echo $$ >"$RUN/pid"
+
+  # 1. Private headless screen: no bar, no keybindings, no XWayland — the app and its
+  #    dialogs only. Tabbed so a second window (e.g. a dialog) stays reachable.
+  cat >"$RUN/sway.cfg" <<EOF
+output HEADLESS-1 resolution $size position 0 0 bg #000000 solid_color
+swaybg_command -
+xwayland disable
+default_border none
+default_floating_border normal
+workspace_layout tabbed
+focus_follows_mouse no
+EOF
+  local before; before=$(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$' || true)
+  env -u WAYLAND_DISPLAY -u DISPLAY -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK \
+    WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 SWAYSOCK="$RUN/sway.sock" \
+    sway -c "$RUN/sway.cfg" >"$RUN/sway.log" 2>&1 &
+  pids+=($!)
+  local wl=""
+  for _ in $(seq 50); do
+    wl=$(comm -13 <(echo "$before") <(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$') | head -1)
+    [[ -n $wl && -S $RUN/sway.sock ]] && break; sleep 0.1
+  done
+  [[ -n $wl ]] || fail "headless sway did not start"
+
+  # 2. VNC on private unix sockets only (the run dir is mode 0700). remote.vnc is what
+  #    collabd pipes an authorized colleague into; local.vnc is your own view. They
+  #    have different names so Hyprland can send only yours to workspace 5.
+  : >"$RUN/vnc.cfg"
+  WAYLAND_DISPLAY=$wl wayvnc -C "$RUN/vnc.cfg" -n "Collab" -k us -o HEADLESS-1 -r \
+    -S "$RUN/wayvnc-remote.sock" -u "$RUN/remote.vnc" >"$RUN/wayvnc-remote.log" 2>&1 &
+  pids+=($!)
+  WAYLAND_DISPLAY=$wl wayvnc -C "$RUN/vnc.cfg" -n "Collab watch" -k us -o HEADLESS-1 -r \
+    -S "$RUN/wayvnc-local.sock" -u "$RUN/local.vnc" >"$RUN/wayvnc-local.log" 2>&1 &
+  pids+=($!)
+  for _ in $(seq 50); do [[ -S $RUN/local.vnc && -S $RUN/remote.vnc ]] && break; sleep 0.1; done
+  [[ -S $RUN/remote.vnc ]] || fail "wayvnc did not start ($(tail -1 "$RUN/wayvnc-remote.log"))"
+
+  # 3. The app, sandboxed: an app-specific persistent home, only the allowed folders,
+  #    no session D-Bus, no access to your Hyprland, clipboard, keys or other files.
+  local appname; appname=$(basename "${APP[0]}")
+  local shome="$DATA/homes/$appname"; mkdir -p "$shome"
+  local bw=(bwrap --die-with-parent --new-session --unshare-pid --unshare-ipc --unshare-uts
+    --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64
+    --symlink usr/bin /sbin --ro-bind /etc /etc --ro-bind /opt /opt --ro-bind-try /var/cache/fontconfig /var/cache/fontconfig
+    --proc /proc --dev /dev --dev-bind /dev/dri /dev/dri --tmpfs /dev/shm --ro-bind /sys /sys
+    --tmpfs /tmp --tmpfs /run --dir "$XDG_RUNTIME_DIR" --chmod 0700 "$XDG_RUNTIME_DIR"
+    --ro-bind "$XDG_RUNTIME_DIR/$wl" "$XDG_RUNTIME_DIR/$wl"
+    --bind "$shome" "$HOME")
+  local p
+  for p in .local/share/fonts .config/fontconfig .config/gtk-3.0 .config/gtk-4.0 .icons .local/share/icons; do
+    [[ -e $HOME/$p ]] && bw+=(--ro-bind "$HOME/$p" "$HOME/$p")
+  done
+  for p in "${ro[@]}"; do bw+=(--ro-bind "$p" "$p"); done
+  for p in "${rw[@]}"; do bw+=(--bind "$p" "$p"); done
+  bw+=(--clearenv --setenv HOME "$HOME" --setenv USER "$USER" --setenv LANG "${LANG:-C.UTF-8}"
+    --setenv PATH /usr/local/bin:/usr/bin --setenv XDG_RUNTIME_DIR "$XDG_RUNTIME_DIR"
+    --setenv WAYLAND_DISPLAY "$wl" --setenv XDG_SESSION_TYPE wayland
+    --setenv GDK_BACKEND wayland --setenv QT_QPA_PLATFORM wayland --setenv MOZ_ENABLE_WAYLAND 1
+    --setenv ELECTRON_OZONE_PLATFORM_HINT wayland --setenv SDL_VIDEODRIVER wayland
+    --chdir "${rw[0]:-${ro[0]:-$HOME}}")
+
+  local folders=()
+  for p in "${rw[@]}"; do folders+=("$p (rw)"); done
+  for p in "${ro[@]}"; do folders+=("$p (ro)"); done
+  local IFS=';'
+  cat >"$RUN/info" <<EOF
+Sharing:   $appname
+Command:   ${APP[*]}
+Code:      $(pretty "$code")
+Folders:   ${folders[*]:-none}
+Watch:     workspace $WS   (share control / share watch)
+EOF
+  unset IFS
+
+  "${bw[@]}" "${APP[@]}" >"$RUN/app.log" 2>&1 &
+  local app=$!
+  pids+=($app)
+  sleep 0.5
+  start_viewer 1
+  wait "$app" || true # the session ends when the shared app exits
+}
+
+case ${1:-pick} in
+  pick) cmd_pick ;;
+  start) shift; cmd_start "$@" ;;
+  start-last) cmd_start_last ;;
+  stop) cmd_stop ;;
+  status) cmd_status ;;
+  control) cmd_viewer control ;;
+  watch) cmd_viewer watch ;;
+  toggle-control) cmd_viewer toggle ;;
+  connect) shift; exec "$COLLABD" connect "$@" ;;
+  password) exec "$COLLABD" set-password ;;
+  access) exec "$COLLABD" unattended "${2:-toggle}" ;;
+  id) exec "$COLLABD" id ;;
+  _run) cmd_run ;;
+  -h | --help | help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) die "unknown command: $1 (see share --help)" ;;
+esac

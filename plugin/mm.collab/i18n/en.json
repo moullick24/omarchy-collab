@@ -1,0 +1,22 @@
+{
+  "idle": "Collab — not sharing",
+  "sharing": "Sharing %1",
+  "yourId": "Your ID",
+  "code": "Code",
+  "folders": "Folders",
+  "connected": "Connected",
+  "nobody": "nobody yet",
+  "noFolders": "none",
+  "shareApp": "Share an app…",
+  "quickChromium": "Share Chromium (no files)",
+  "connect": "Connect to a colleague…",
+  "allowPassword": "Allow access with ID + password",
+  "setPassword": "Set access password…",
+  "copyId": "Copy my ID",
+  "watch": "Watch on workspace 5",
+  "takeControl": "Take control",
+  "copyCode": "Copy session code",
+  "stop": "Stop sharing",
+  "tooltipIdle": "Collab — ID %1",
+  "tooltipSharing": "Collab: sharing %1 — code %2"
+}

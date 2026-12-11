@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+"""collabd — the network half of Collab.
+
+  collabd daemon            run the LAN service (systemd user unit collabd.service)
+  collabd connect [CODE]    connect to a colleague by session code or ID
+  collabd set-password      set the password for ID + password access
+  collabd unattended on|off allow or refuse ID + password access
+  collabd id                print this machine's ID
+  collabd status            print ID, access mode and connected peers
+
+How it fits together
+  * Every machine has a permanent 9-digit ID; every sharing session (`share`)
+    gets a random 6-digit code. The daemon advertises `_omacollab._tcp` over
+    mDNS with only the ID in its TXT record.
+  * The client finds the peer by ID from mDNS, or asks each Collab peer on the
+    LAN whether it currently holds the session code (a "probe").
+  * One TLS connection on port 5900 carries the request and then, once
+    allowed, the VNC stream itself, piped to wayvnc's private unix socket.
+    The server certificate is pinned on first use, per peer ID.
+  * A session code or an ID without a password asks the sharer to accept.
+    An ID with the right password connects without asking, but only while
+    the sharer has turned that on (`collabd unattended on`).
+"""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PORT = 5900
+SERVICE = "_omacollab._tcp"
+HOME = Path.home()
+DATA = HOME / ".local/share/collab"
+CONF = HOME / ".config/collab"
+RUN = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "collab"
+SHARE = shutil.which("share") or str(HOME / ".local/bin/share")
+ACCESS = CONF / "access.json"
+KNOWN = DATA / "known_peers.json"
+PROMPT_TIMEOUT = 60
+MAX_LINE = 4096
+
+
+# ---------------------------------------------------------------- helpers
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def notify(title, body="", urgency="normal", timeout=6000):
+    subprocess.run(["notify-send", "-u", urgency, "-t", str(timeout), title, body],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def bar_refresh():
+    subprocess.run(["omarchy-shell", "-q", "mm.collab", "refresh"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def digits(s):
+    return re.sub(r"\D", "", s or "")
+
+
+def pretty(code):
+    return " ".join(code[i:i + 3] for i in range(0, len(code), 3))
+
+
+def my_id():
+    DATA.mkdir(parents=True, exist_ok=True)
+    f = DATA / "id"
+    if not f.exists():
+        f.write_text("".join(secrets.choice("0123456789") for _ in range(9)) + "\n")
+    return digits(f.read_text())
+
+
+def peer_name():
+    return f"{os.environ.get('USER', 'someone')}@{socket.gethostname()}"
+
+
+def read_json(path, default):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data, mode=0o600):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.chmod(tmp, mode)
+    tmp.replace(path)
+
+
+def session():
+    """The running share session, from the info file `share` writes."""
+    try:
+        text = (RUN / "info").read_text()
+    except OSError:
+        return None
+    info = {}
+    for line in text.splitlines():
+        m = re.match(r"^([A-Za-z]+):\s*(.*)$", line)
+        if m:
+            info[m.group(1).lower()] = m.group(2).strip()
+    info["code"] = digits(info.get("code", ""))
+    return info if info.get("code") else None
+
+
+def ask_secret(title, desc, prompt="Password"):
+    """Masked password entry via pinentry (part of gnupg, always installed)."""
+    exe = next((p for p in ("pinentry-qt", "pinentry-gnome3", "pinentry-gtk", "pinentry")
+                if shutil.which(p)), None)
+    if not exe:
+        raise SystemExit("collabd: no pinentry found for password entry")
+    esc = lambda s: s.replace("%", "%25").replace("\n", "%0A")
+    script = (f"SETTITLE {esc(title)}\nSETDESC {esc(desc)}\nSETPROMPT {esc(prompt)}\n"
+              "GETPIN\nBYE\n")
+    out = subprocess.run([exe], input=script, capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if line.startswith("D "):
+            return re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), line[2:])
+    return None  # cancelled or empty
+
+
+def menu_input(prompt):
+    try:
+        return subprocess.run(["omarchy-menu-input", prompt], capture_output=True,
+                              text=True, timeout=300).stdout.strip()
+    except subprocess.TimeoutExpired:
+        return ""
+
+
+# ---------------------------------------------------------------- access (ID + password)
+
+def hash_pw(pw, salt):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, 300_000).hex()
+
+
+def check_pw(pw):
+    acc = read_json(ACCESS, {})
+    if not acc.get("enabled") or not acc.get("hash") or not pw:
+        return False
+    return hmac.compare_digest(hash_pw(pw, bytes.fromhex(acc["salt"])), acc["hash"])
+
+
+def cmd_set_password():
+    pw = ask_secret("Collab", "Set the password a colleague needs, with your ID,\n"
+                    "to connect without you accepting.", "New password")
+    if not pw:
+        return 1
+    if len(pw) < 8:
+        notify("Collab", "Password not changed: use at least 8 characters", "critical")
+        return 1
+    again = ask_secret("Collab", "Type the password again.", "Confirm")
+    if again != pw:
+        notify("Collab", "Password not changed: they didn't match", "critical")
+        return 1
+    acc = read_json(ACCESS, {})
+    salt = secrets.token_bytes(16)
+    acc.update(salt=salt.hex(), hash=hash_pw(pw, salt))
+    acc.setdefault("enabled", False)
+    write_json(ACCESS, acc)
+    notify("Collab", "Access password set" + ("" if acc["enabled"] else
+           " — turn on “Allow access with password” to use it"))
+    bar_refresh()
+    return 0
+
+
+def cmd_unattended(state):
+    acc = read_json(ACCESS, {})
+    if state == "toggle":
+        state = "off" if acc.get("enabled") else "on"
+    if state == "on" and not acc.get("hash"):
+        if cmd_set_password() != 0:
+            return 1
+        acc = read_json(ACCESS, {})
+    acc["enabled"] = state == "on"
+    write_json(ACCESS, acc)
+    notify("Collab", "Access with ID + password is " + ("ON" if acc["enabled"] else "off"))
+    bar_refresh()
+    return 0
+
+
+# ---------------------------------------------------------------- server
+
+def tls_material():
+    DATA.mkdir(parents=True, exist_ok=True)
+    key, cert = DATA / "tls.key", DATA / "tls.crt"
+    if not (key.exists() and cert.exists()):
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                        "ec_paramgen_curve:prime256v1", "-nodes", "-days", "3650",
+                        "-subj", f"/CN=collab-{my_id()}", "-keyout", str(key),
+                        "-out", str(cert)], check=True, capture_output=True)
+        os.chmod(key, 0o600)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(cert, key)
+    return ctx
+
+
+class Server:
+    def __init__(self):
+        self.id = my_id()
+        self.prompt_lock = asyncio.Lock()
+        self.failures = {}  # ip -> [count, locked_until]
+        self.peers = {}     # connection id -> name
+
+    def write_peers(self):
+        if RUN.exists():
+            (RUN / "peers").write_text("\n".join(sorted(set(self.peers.values()))) + "\n")
+        bar_refresh()
+
+    async def ask_user(self, who, what):
+        """Accept / Decline prompt on the sharer's screen."""
+        async with self.prompt_lock:
+            notify("Collab", f"{who} wants to {what}", "critical", PROMPT_TIMEOUT * 1000)
+            proc = await asyncio.create_subprocess_exec(
+                "omarchy-menu-select", f"Collab: {who} wants to {what}",
+                # Decline first: Enter on an unexpected request must not let anyone in.
+                "Decline", "Accept", "--", "--width", "620", stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL)
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), PROMPT_TIMEOUT)
+            except asyncio.TimeoutError:
+                proc.kill()
+                subprocess.run(["omarchy-menu", "close"], capture_output=True)
+                return False
+            return out.decode().strip() == "Accept"
+
+    async def wait_session(self, timeout):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if session() and (RUN / "remote.vnc").exists():
+                return True
+            await asyncio.sleep(0.25)
+        return False
+
+    async def run_share(self, *args):
+        proc = await asyncio.create_subprocess_exec(
+            SHARE, *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        _, err = await proc.communicate()
+        return proc.returncode == 0, err.decode().strip()
+
+    def locked(self, ip):
+        n, until = self.failures.get(ip, (0, 0))
+        return until > time.monotonic()
+
+    def fail(self, ip):
+        n, _ = self.failures.get(ip, (0, 0))
+        n += 1
+        self.failures[ip] = (n, time.monotonic() + 300 if n >= 5 else 0)
+
+    async def authorize(self, req, ip):
+        """Returns (ok, error)."""
+        code = digits(req.get("code"))
+        who = re.sub(r"[^\w.@ -]", "", str(req.get("name", "someone")))[:64] or "someone"
+        sess = session()
+
+        if sess and code == sess["code"]:
+            if not await self.ask_user(who, f"use {sess.get('sharing', 'your shared app')}"):
+                return False, "declined"
+            return True, who
+
+        if code != self.id:
+            return False, "unknown code"
+
+        pw = req.get("password")
+        if pw:
+            if self.locked(ip):
+                return False, "too many attempts — try again in 5 minutes"
+            if not check_pw(str(pw)[:256]):
+                self.fail(ip)
+                await asyncio.sleep(2)
+                return False, "wrong password, or password access is off"
+            self.failures.pop(ip, None)
+            if not session():
+                ok, err = await self.run_share("start-last")
+                if not ok:
+                    return False, err or "nothing to share yet"
+            notify("Collab", f"{who} connected with your password")
+            return True, who
+
+        # ID without password: a request. If nothing is shared yet, the sharer
+        # picks the app right after accepting.
+        what = f"use {sess.get('sharing')}" if sess else "connect (you'll pick an app)"
+        if not await self.ask_user(who, what):
+            return False, "declined"
+        if not session():
+            asyncio.create_task(self.run_share("pick"))
+            if not await self.wait_session(180):
+                return False, "nothing was shared"
+        return True, who
+
+    async def handle(self, reader, writer):
+        ip = (writer.get_extra_info("peername") or ("?",))[0]
+        try:
+            line = await asyncio.wait_for(reader.readline(), 30)
+            req = json.loads(line[:MAX_LINE] or b"{}")
+            op = req.get("op")
+            if op == "probe":
+                sess, code = session(), digits(req.get("code"))
+                match = code == self.id or bool(sess and code == sess["code"])
+                await self.reply(writer, {"match": match, "id": self.id})
+                return
+            if op != "connect":
+                await self.reply(writer, {"error": "bad request"})
+                return
+            ok, info = await self.authorize(req, ip)
+            if not ok:
+                await self.reply(writer, {"error": info})
+                return
+            if not (RUN / "remote.vnc").exists():
+                await self.reply(writer, {"error": "the shared screen is not running"})
+                return
+            vr, vw = await asyncio.open_unix_connection(str(RUN / "remote.vnc"))
+            await self.reply(writer, {"ok": True, "id": self.id})
+            key = id(writer)
+            self.peers[key] = info
+            self.write_peers()
+            notify("Collab", f"{info} is connected")
+            try:
+                await pipe(reader, writer, vr, vw)
+            finally:
+                self.peers.pop(key, None)
+                self.write_peers()
+                notify("Collab", f"{info} disconnected")
+        except (asyncio.TimeoutError, ValueError, ConnectionError, ssl.SSLError) as e:
+            log(f"{ip}: {e!r}")
+        finally:
+            writer.close()
+
+    async def reply(self, writer, obj):
+        writer.write((json.dumps(obj) + "\n").encode())
+        await writer.drain()
+
+
+async def pump(src, dst):
+    try:
+        while data := await src.read(65536):
+            dst.write(data)
+            await dst.drain()
+    except (ConnectionError, ssl.SSLError, OSError):
+        pass
+    finally:
+        try:
+            dst.close()
+        except Exception:
+            pass
+
+
+async def pipe(r1, w1, r2, w2):
+    a = asyncio.create_task(pump(r1, w2))
+    b = asyncio.create_task(pump(r2, w1))
+    await asyncio.wait({a, b}, return_when=asyncio.FIRST_COMPLETED)
+    for t in (a, b):
+        t.cancel()
+
+
+async def daemon():
+    srv = Server()
+    ctx = tls_material()
+    server = await asyncio.start_server(srv.handle, "0.0.0.0", PORT, ssl=ctx)
+    # mDNS: advertise only the ID; session codes are answered by probe.
+    avahi = await asyncio.create_subprocess_exec(
+        "avahi-publish", "-s", f"Collab {srv.id}", SERVICE, str(PORT), f"id={srv.id}",
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    log(f"collabd: ID {pretty(srv.id)} listening on :{PORT}")
+    try:
+        async with server:
+            await server.serve_forever()
+    finally:
+        avahi.terminate()
+
+
+# ---------------------------------------------------------------- client
+
+def discover():
+    """Collab peers on the LAN from mDNS: [(ip, id)]."""
+    try:
+        out = subprocess.run(["avahi-browse", "-rpt", SERVICE], capture_output=True,
+                             text=True, timeout=6).stdout
+    except subprocess.TimeoutExpired:
+        return []
+    peers, mine = {}, my_id()
+    for line in out.splitlines():
+        f = line.split(";")
+        if len(f) >= 10 and f[0] == "=" and f[2] == "IPv4" and not f[7].startswith("127."):
+            m = re.search(r'"id=(\d+)"', f[9])
+            if m and m.group(1) != mine:
+                peers[m.group(1)] = f[7]
+    return [(ip, pid) for pid, ip in peers.items()]
+
+
+def client_ctx():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE  # pinned by fingerprint below instead
+    return ctx
+
+
+async def open_peer(ip, peer_id):
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_connection(ip, PORT, ssl=client_ctx()), 5)
+    der = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
+    fp = hashlib.sha256(der).hexdigest()
+    known = read_json(KNOWN, {})
+    if peer_id in known and known[peer_id] != fp:
+        writer.close()
+        raise SystemExit(f"collabd: {pretty(peer_id)} presented a different key than last time — "
+                         f"refusing to connect. If they reinstalled, remove it from {KNOWN}.")
+    return reader, writer, fp
+
+
+async def request(ip, peer_id, obj, timeout):
+    reader, writer, fp = await open_peer(ip, peer_id)
+    writer.write((json.dumps(obj) + "\n").encode())
+    await writer.drain()
+    line = await asyncio.wait_for(reader.readline(), timeout)
+    return json.loads(line[:MAX_LINE] or b"{}"), reader, writer, fp
+
+
+async def find(code):
+    peers = discover()
+    for ip, pid in peers:
+        if pid == code:
+            return ip, pid
+    for ip, pid in peers:
+        try:
+            resp, _, w, _ = await request(ip, pid, {"op": "probe", "code": code}, 5)
+            w.close()
+            if resp.get("match"):
+                return ip, pid
+        except (OSError, asyncio.TimeoutError, ssl.SSLError, ValueError):
+            continue
+    return None, None
+
+
+async def connect(code):
+    code = digits(code) or digits(menu_input("Collab: enter the 6-digit code or 9-digit ID"))
+    if len(code) not in (6, 9):
+        if code:
+            notify("Collab", "Enter a 6-digit session code or a 9-digit ID", "critical")
+        return 1
+    ip, pid = await find(code)
+    if not ip:
+        notify("Collab", f"Nobody on this network has code {pretty(code)}", "critical")
+        return 1
+
+    req = {"op": "connect", "code": code, "name": peer_name()}
+    if len(code) == 9:
+        pw = ask_secret("Collab", f"Connect to {pretty(code)}.\n\nEnter their access password, "
+                        "or leave it empty to ask them to accept.", "Password")
+        if pw:
+            req["password"] = pw
+    if "password" not in req:
+        notify("Collab", f"Waiting for {pretty(pid)} to accept…", timeout=PROMPT_TIMEOUT * 1000)
+
+    try:
+        resp, reader, writer, fp = await request(ip, pid, req, PROMPT_TIMEOUT + 200)
+    except (OSError, asyncio.TimeoutError, ssl.SSLError, ValueError) as e:
+        notify("Collab", f"Could not reach {pretty(pid)}: {e}", "critical")
+        return 1
+    if not resp.get("ok"):
+        notify("Collab", f"Not connected: {resp.get('error', 'refused')}", "critical")
+        writer.close()
+        return 1
+    known = read_json(KNOWN, {})
+    if pid not in known:
+        known[pid] = fp
+        write_json(KNOWN, known)
+
+    # Local end of the tunnel: vncviewer connects here, without its own auth;
+    # the TLS connection above is already authorized and encrypted.
+    accepted = asyncio.get_running_loop().create_future()
+
+    async def on_viewer(vr, vw):
+        if accepted.done():
+            vw.close()
+            return
+        accepted.set_result(True)
+        await pipe(vr, vw, reader, writer)
+
+    local = await asyncio.start_server(on_viewer, "127.0.0.1", 0)
+    lport = local.sockets[0].getsockname()[1]
+    viewer = await asyncio.create_subprocess_exec(
+        "vncviewer", "-SecurityTypes=None", "-FullScreen=1", "-FullscreenSystemKeys=0",
+        "-RemoteResize=0", "-Shared=1", f"127.0.0.1::{lport}",
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    await viewer.wait()
+    local.close()
+    writer.close()
+    return 0
+
+
+def cmd_status():
+    acc = read_json(ACCESS, {})
+    print(f"ID:        {pretty(my_id())}")
+    print(f"Password:  {'on' if acc.get('enabled') else 'off'}"
+          f"{'' if acc.get('hash') else ' (no password set)'}")
+    sess = session()
+    if sess:
+        print(f"Code:      {pretty(sess['code'])}   ({sess.get('sharing', '')})")
+        peers = (RUN / "peers").read_text().split() if (RUN / "peers").exists() else []
+        print(f"Connected: {', '.join(peers) or 'nobody'}")
+    return 0
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "status"
+    if cmd == "daemon":
+        my_id()
+        asyncio.run(daemon())
+    elif cmd == "connect":
+        return asyncio.run(connect(argv[2] if len(argv) > 2 else ""))
+    elif cmd == "set-password":
+        return cmd_set_password()
+    elif cmd == "unattended" and len(argv) > 2 and argv[2] in ("on", "off", "toggle"):
+        return cmd_unattended(argv[2])
+    elif cmd == "id":
+        print(pretty(my_id()))
+    elif cmd == "status":
+        return cmd_status()
+    else:
+        print(__doc__.split("\n\n")[0] + "\n" + __doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except KeyboardInterrupt:
+        sys.exit(130)

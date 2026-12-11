@@ -1,0 +1,91 @@
+# Collab
+
+Share **one app** with a colleague on the same network, by code, without giving up
+your own mouse and keyboard. Built for [Omarchy](https://omarchy.org) (Hyprland).
+
+- Your colleague controls only the app you chose, on a separate virtual screen.
+  Your cursor, keyboard focus and clipboard are never touched.
+- You watch what they do live on **workspace 5**, and can take control at any time.
+- The app runs in a sandbox that sees **only the folders you pick**, either
+  read-only or read-write. With no folders picked, it sees none of your files.
+- Both machines run the same thing, so either of you can share or connect.
+
+## Connecting
+
+Every machine has a permanent **9-digit ID**. Every sharing session gets a fresh
+**6-digit code**.
+
+| You want to… | You | Your colleague |
+|---|---|---|
+| Share an app, approving the connection | Start sharing and read out the session code | Connect and enter the code. You click **Accept** |
+| Let them ask first | Nothing yet | Connect and enter your ID, leaving the password empty. You click **Accept**, then pick the app |
+| Let them in without asking | Set an access password and turn on **Allow access with ID + password** | Connect and enter your ID plus the password. This opens the last app you shared |
+
+Access by password is off until you turn it on. After 5 wrong passwords from the
+same address, it locks for 5 minutes.
+
+## Using it
+
+Click the ship in the bar, or use the keyboard:
+
+| Key | Action |
+|---|---|
+| `Super + Ctrl + S` | Share an app, or manage the running session |
+| `Super + Ctrl + J` | Connect to a colleague |
+| `Super + Ctrl + 5` | Take control / go back to view only, on your workspace-5 view |
+
+From a terminal:
+
+```
+share                                   # pick an app and folders from menus
+share start --rw ~/Work/projX -- code   # share a command directly
+share status | stop
+share connect [CODE-or-ID]
+share password                          # set the access password
+share access on|off
+```
+
+## Install
+
+On each Omarchy machine:
+
+```
+git clone <this repo> ~/Work/collab
+~/Work/collab/install.sh
+```
+
+The installer adds `wayvnc` and `tigervnc` if they're missing, links `share` and
+`collabd` into `~/.local/bin`, and installs the bar plugin, the Hyprland snippet and
+the `collabd` user service. It also opens TCP port 5900 in ufw to your LAN subnet
+only. Run it again to update, or run `uninstall.sh` to remove it (add `--purge` to
+also delete your ID and keys).
+
+## How it works
+
+```
+ colleague                                   you
+ vncviewer ─► collabd connect ══TLS:5900══► collabd ─► wayvnc (unix socket)
+                                                        └─ headless sway (own seat)
+                                                             └─ bubblewrap ─► the app
+                                          your Hyprland, workspace 5: view-only viewer
+```
+
+- **Discovery:** each `collabd` advertises `_omacollab._tcp` over mDNS (Avahi),
+  with only its ID in the record. The client finds an ID directly, and finds a
+  session code by asking each Collab machine on the LAN whether it holds that code.
+- **Transport:** one TLS 1.3 connection carries the request and then the VNC stream
+  itself, so wayvnc only ever listens on private unix sockets. The client trusts a
+  machine's certificate the first time it connects (pinned per ID in
+  `~/.local/share/collab/known_peers.json`) and refuses later connections if the
+  certificate changes.
+- **Isolation:** the shared app runs on its own headless sway compositor, with its
+  own seat, no keybindings and no XWayland, inside bubblewrap. It gets a private
+  home (`~/.local/share/collab/homes/<app>`), no session D-Bus, and only the
+  folders you allowed.
+
+## Limits
+
+- Same network only. Machines find each other by mDNS, and nothing goes through
+  the internet.
+- Shared apps must support Wayland natively (browsers, Electron, GTK and Qt apps do).
+- No audio, and the clipboard isn't shared.
