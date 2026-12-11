@@ -8,7 +8,7 @@ import qs.Ui
 // Collab: a ship in the bar for `share` / `collabd`. Idle it sits in the bar's
 // normal color; while a session runs it turns the urgent color. Left click
 // opens the menu: your ID, the session code, who is connected, and every
-// action. Right click during a session jumps to workspace 5 to watch.
+// action. Right click during a session jumps to your live view of it.
 // `share` and `collabd` call `omarchy-shell mm.collab refresh` whenever
 // something changes, so the widget never polls.
 BarWidget {
@@ -21,7 +21,6 @@ BarWidget {
   readonly property string shareCmd: home + "/.local/bin/share"
   readonly property string runDir: (Quickshell.env("XDG_RUNTIME_DIR") || "/run/user/1000") + "/collab"
   readonly property string barFont: root.bar ? root.bar.fontFamily : Style.font.family
-  readonly property string watchWorkspace: "5"
 
   property bool sharing: false
   property bool viewOnly: true
@@ -87,7 +86,8 @@ BarWidget {
       case "access": share("access toggle"); break
       case "password": share("password"); break
       case "copyId": run(copy(myId)); break
-      case "watch": run("hyprctl dispatch 'hl.dsp.focus({ workspace = \"" + watchWorkspace + "\" })'"); break
+      case "watch": share("focus"); break
+      case "open": share("open"); break
       case "control": share(viewOnly ? "control" : "watch"); break
       case "copyCode": run(copy(code)); break
       case "stop": share("stop"); break
@@ -251,6 +251,7 @@ BarWidget {
 
       // Not sharing.
       MenuRow { visible: !root.sharing; text: strings.t("shareApp"); action: "pick" }
+      MenuRow { visible: !root.sharing; text: strings.t("shareOpen"); action: "open" }
       MenuRow { visible: !root.sharing; text: strings.t("quickChromium"); action: "chromium" }
       MenuRow { visible: !root.sharing; text: strings.t("connect"); action: "connect" }
 

@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""collab-apps — map open Hyprland windows to the apps that made them.
+
+Reads `hyprctl clients -j` on stdin and prints one line per shareable app:
+"<label>\t<command>", where the command comes from the app's .desktop entry.
+Used by `share open`.
+"""
+
+import configparser
+import json
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+
+SKIP = {"vncviewer"}  # Collab's own viewers
+
+
+def desktop_entries():
+    dirs = [Path.home() / ".local/share/applications", Path("/usr/share/applications")]
+    for d in dirs:
+        for f in sorted(d.glob("*.desktop")) if d.is_dir() else []:
+            cp = configparser.RawConfigParser(strict=False, interpolation=None)
+            try:
+                cp.read(f, encoding="utf-8")
+                e = cp["Desktop Entry"]
+            except (configparser.Error, KeyError, UnicodeDecodeError):
+                continue
+            if e.get("Type", "Application") != "Application" or e.get("Terminal") == "true":
+                continue
+            cmd = re.sub(r"\s%[a-zA-Z]", "", e.get("Exec", "")).strip()
+            if not cmd:
+                continue
+            yield {"file": f.stem.lower(), "name": e.get("Name", f.stem),
+                   "wmclass": e.get("StartupWMClass", "").lower(), "cmd": cmd,
+                   "bin": os.path.basename(shlex.split(cmd)[0]).lower() if cmd else ""}
+
+
+def match(cls, entries):
+    c = cls.lower()
+    for key in ("wmclass", "file", "bin"):
+        for e in entries:
+            if e[key] and e[key] == c:
+                return e
+    for e in entries:  # reverse-DNS ids, e.g. org.gnome.Nautilus -> nautilus
+        if e["file"] and (c.endswith("." + e["file"]) or e["file"].endswith("." + c)):
+            return e
+    return None
+
+
+def main():
+    clients = json.load(sys.stdin)
+    entries = list(desktop_entries())
+    seen = set()
+    for w in clients:
+        cls = w.get("class") or w.get("initialClass") or ""
+        if not cls or cls.lower() in SKIP or cls in seen:
+            continue
+        e = match(cls, entries)
+        if not e:
+            continue
+        seen.add(cls)
+        title = (w.get("title") or "").replace("\t", " ")
+        if len(title) > 50:
+            title = title[:49] + "…"
+        label = f"{e['name']} — {title}" if title and title != e["name"] else e["name"]
+        print(f"{label}\t{e['cmd']}")
+
+
+if __name__ == "__main__":
+    main()

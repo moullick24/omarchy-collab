@@ -3,7 +3,8 @@
 # touching your own cursor, keyboard focus or clipboard.
 #
 # The app runs on a private headless sway screen (its own seat) inside a bubblewrap
-# sandbox that sees only the folders you allow. You watch it live on workspace 5.
+# sandbox that sees only the folders you allow. You watch it live on a workspace of
+# its own (the first empty one).
 # Your colleague reaches it through collabd with this session's 6-digit code (you
 # accept the request), or with your 9-digit ID and access password.
 #
@@ -13,16 +14,18 @@
 #       --ro DIR                  let the app read DIR (repeatable)
 #       --size WxH                shared screen size (default 1920x1080)
 #   share start-last              share the last app again, with the same folders
+#   share open                    pick one of your open apps: a separate copy of it is
+#                                 shared (your window stays yours)
+#   share focus                   jump to your live view of the shared screen
 #   share stop                    end the session
 #   share status                  show your ID, the session code and who is connected
-#   share control | watch         your workspace-5 view: take control / view only
+#   share control | watch         your live view: take control / view only
 #   share toggle-control          switch between the two
 #   share connect [CODE]          connect to a colleague's session code or ID
 #   share password                set the password for ID + password access
 #   share access on|off|toggle    allow or refuse ID + password access
 set -euo pipefail
 
-WS=5
 DATA="$HOME/.local/share/collab"
 CONF="$HOME/.config/collab"
 RUN="${XDG_RUNTIME_DIR:-/run/user/$UID}/collab"
@@ -33,7 +36,15 @@ running() { [[ -f $RUN/pid ]] && kill -0 "$(cat "$RUN/pid")" 2>/dev/null; }
 bar_refresh() { omarchy-shell -q mm.collab refresh >/dev/null 2>&1 || true; }
 pretty() { sed -E 's/([0-9]{3})/\1 /g; s/ $//' <<<"$1"; }
 ensure_daemon() { systemctl --user is-active -q collabd 2>/dev/null || systemctl --user start collabd 2>/dev/null || true; }
-focus_ws() { hyprctl dispatch "hl.dsp.focus({ workspace = \"$WS\" })" >/dev/null; }
+# Your live view sits on a workspace of its own; jump to wherever that is.
+focus_view() {
+  local addr
+  addr=$(hyprctl clients -j | python3 -Ic 'import json,sys
+for c in json.load(sys.stdin):
+    if c["title"] == "Collab watch - TigerVNC": print(c["address"]); break')
+  [[ -n $addr ]] || die "your view of the shared screen isn't open (share watch reopens it)"
+  hyprctl dispatch "hl.dsp.focus({ window = \"address:$addr\" })" >/dev/null
+}
 
 start_viewer() { # $1 = 1 view-only, 0 control
   [[ -f $RUN/viewer.pid ]] && kill "$(cat "$RUN/viewer.pid")" 2>/dev/null || true
@@ -48,8 +59,19 @@ cmd_status() {
   running || exit 1
 }
 
+# A supervisor that died without cleaning up (killed, crashed) leaves its children and
+# files behind; kill what it recorded and clear the run dir.
+clear_stale() {
+  running && return 0
+  [[ -d $RUN ]] || return 0
+  local p
+  for p in $(cat "$RUN/pids" "$RUN/viewer.pid" 2>/dev/null); do kill "$p" 2>/dev/null || true; done
+  rm -rf "$RUN"
+  bar_refresh
+}
+
 cmd_stop() {
-  running || { echo "Not sharing."; return 0; }
+  running || { clear_stale; echo "Not sharing."; return 0; }
   kill -TERM "$(cat "$RUN/pid")"
   for _ in $(seq 50); do running || break; sleep 0.1; done
   echo "Sharing stopped."
@@ -72,9 +94,9 @@ cmd_pick() {
     local code choice
     code=$(sed -n 's/^Code: *//p' "$RUN/info")
     choice=$(omarchy-menu-select "Collab: sharing — code $code" \
-      "Watch on workspace $WS" "Take control / view only" "Copy code" "Stop sharing") || exit 0
+      "Watch" "Take control / view only" "Copy code" "Stop sharing") || exit 0
     case $choice in
-      Watch*) focus_ws ;;
+      Watch*) focus_view ;;
       Take*) cmd_viewer toggle ;;
       Copy*) printf '%s' "${code// /}" | wl-copy && notify-send -t 2500 "Collab" "Code copied" ;;
       Stop*) cmd_stop ;;
@@ -98,6 +120,13 @@ cmd_pick() {
   app=$(omarchy-menu-select "Share which app?" "${sorted[@]}") || exit 0
   [[ -n $app ]] || exit 0
 
+  pick_folders
+  eval "set -- ${exec_of[$app]}"
+  exec "$0" start "${FOLDER_ARGS[@]}" -- "$@"
+}
+
+# Sets FOLDER_ARGS to --rw/--ro options for the folders the app may open.
+pick_folders() {
   local dirs=() d
   for d in "$HOME/Work"/* "$HOME"/{Documents,Downloads,Desktop,Pictures}; do [[ -d $d ]] && dirs+=("${d/#$HOME/\~}"); done
   local picked
@@ -107,12 +136,30 @@ cmd_pick() {
     mode=$(omarchy-menu-select "Folder access" "Read and write" "Read only") || exit 0
     [[ $mode == "Read only" ]] && mode=ro || mode=rw
   fi
-  local args=()
+  FOLDER_ARGS=()
   while IFS= read -r d; do
-    [[ -n $d ]] && args+=("--$mode" "${d/#\~/$HOME}")
+    [[ -n $d ]] && FOLDER_ARGS+=("--$mode" "${d/#\~/$HOME}")
   done < <(python3 -Ic 'import json,sys; [print(x) for x in json.loads(sys.argv[1] or "[]")]' "$picked")
-  eval "set -- ${exec_of[$app]}"
-  exec "$0" start "${args[@]}" -- "$@"
+}
+
+# Pick one of the apps you have open. Hyprland has a single seat, so a colleague
+# can't drive your actual window without driving your cursor too; instead a
+# separate copy of the same app opens in the shared space. Your window stays yours.
+cmd_open() {
+  running && die "already sharing — run 'share stop' first"
+  local rows=() line
+  mapfile -t rows < <(hyprctl clients -j | python3 -I "$(dirname "$(readlink -f "$0")")/collab-apps")
+  ((${#rows[@]})) || die "no open apps that can be shared"
+  local labels=()
+  for line in "${rows[@]}"; do labels+=("${line%%$'\t'*}"); done
+  local choice; choice=$(omarchy-menu-select "Share a copy of which open app?" "${labels[@]}") || exit 0
+  [[ -n $choice ]] || exit 0
+  local cmd=""
+  for line in "${rows[@]}"; do [[ ${line%%$'\t'*} == "$choice" ]] && cmd=${line#*$'\t'}; done
+  [[ -n $cmd ]] || exit 0
+  pick_folders
+  eval "set -- $cmd"
+  exec "$0" start "${FOLDER_ARGS[@]}" -- "$@"
 }
 
 cmd_start_last() {
@@ -134,6 +181,7 @@ cmd_start() {
     esac
   done
   (($#)) || die "usage: share start [--rw DIR] [--ro DIR] [--size WxH] -- COMMAND..."
+  clear_stale
   running && die "already sharing — run 'share stop' first"
   command -v "$1" >/dev/null || die "command not found: $1"
   local d
@@ -158,7 +206,7 @@ cmd_start() {
   bar_refresh
   printf '%s' "$code" | wl-copy 2>/dev/null || true
   notify-send -t 15000 "Collab: sharing $(basename "$1")" \
-    "Session code  $(pretty "$code")  (copied)\nYour colleague enters it, you accept.\nWatch on workspace $WS" 2>/dev/null || true
+    "Session code  $(pretty "$code")  (copied)\nYour colleague enters it, you accept.\nYour live view is on its own workspace" 2>/dev/null || true
 }
 
 # The supervisor: owns every process of one session and tears them all down.
@@ -168,6 +216,7 @@ cmd_run() {
   local pids=()
   cleanup() {
     trap - EXIT TERM INT
+    set +e # never stop half-way: a viewer you already closed must not abort the rest
     [[ -f $RUN/viewer.pid ]] && kill "$(cat "$RUN/viewer.pid")" 2>/dev/null
     for ((i = ${#pids[@]} - 1; i >= 0; i--)); do kill "${pids[i]}" 2>/dev/null; done
     sleep 0.3; rm -rf "$RUN"
@@ -194,7 +243,7 @@ EOF
   env -u WAYLAND_DISPLAY -u DISPLAY -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK \
     WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 SWAYSOCK="$RUN/sway.sock" \
     sway -c "$RUN/sway.cfg" >"$RUN/sway.log" 2>&1 &
-  pids+=($!)
+  pids+=($!); echo $! >>"$RUN/pids"
   local wl=""
   for _ in $(seq 50); do
     wl=$(comm -13 <(echo "$before") <(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$') | head -1)
@@ -204,14 +253,14 @@ EOF
 
   # 2. VNC on private unix sockets only (the run dir is mode 0700). remote.vnc is what
   #    collabd pipes an authorized colleague into; local.vnc is your own view. They
-  #    have different names so Hyprland can send only yours to workspace 5.
+  #    have different names so Hyprland can tell your view apart from a colleague's.
   : >"$RUN/vnc.cfg"
   WAYLAND_DISPLAY=$wl wayvnc -C "$RUN/vnc.cfg" -n "Collab" -k us -o HEADLESS-1 -r \
     -S "$RUN/wayvnc-remote.sock" -u "$RUN/remote.vnc" >"$RUN/wayvnc-remote.log" 2>&1 &
-  pids+=($!)
+  pids+=($!); echo $! >>"$RUN/pids"
   WAYLAND_DISPLAY=$wl wayvnc -C "$RUN/vnc.cfg" -n "Collab watch" -k us -o HEADLESS-1 -r \
     -S "$RUN/wayvnc-local.sock" -u "$RUN/local.vnc" >"$RUN/wayvnc-local.log" 2>&1 &
-  pids+=($!)
+  pids+=($!); echo $! >>"$RUN/pids"
   for _ in $(seq 50); do [[ -S $RUN/local.vnc && -S $RUN/remote.vnc ]] && break; sleep 0.1; done
   [[ -S $RUN/remote.vnc ]] || fail "wayvnc did not start ($(tail -1 "$RUN/wayvnc-remote.log"))"
 
@@ -248,13 +297,18 @@ Sharing:   $appname
 Command:   ${APP[*]}
 Code:      $(pretty "$code")
 Folders:   ${folders[*]:-none}
-Watch:     workspace $WS   (share control / share watch)
+Watch:     share focus   (share control / share watch)
 EOF
   unset IFS
 
+  case $appname in
+    google-chrome* | chromium* | chrome | brave* | microsoft-edge* | vivaldi* | thorium*)
+      APP+=(--no-first-run --no-default-browser-check --password-store=basic
+        --ozone-platform=wayland --disable-features=ChromeWhatsNewUI) ;;
+  esac
   "${bw[@]}" "${APP[@]}" >"$RUN/app.log" 2>&1 &
   local app=$!
-  pids+=($app)
+  pids+=($app); echo $app >>"$RUN/pids"
   sleep 0.5
   start_viewer 1
   wait "$app" || true # the session ends when the shared app exits
@@ -264,6 +318,8 @@ case ${1:-pick} in
   pick) cmd_pick ;;
   start) shift; cmd_start "$@" ;;
   start-last) cmd_start_last ;;
+  open) cmd_open ;;
+  focus) focus_view ;;
   stop) cmd_stop ;;
   status) cmd_status ;;
   control) cmd_viewer control ;;
@@ -274,6 +330,6 @@ case ${1:-pick} in
   access) exec "$COLLABD" unattended "${2:-toggle}" ;;
   id) exec "$COLLABD" id ;;
   _run) cmd_run ;;
-  -h | --help | help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h | --help | help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command: $1 (see share --help)" ;;
 esac

@@ -5,9 +5,13 @@ your own mouse and keyboard. Built for [Omarchy](https://omarchy.org) (Hyprland)
 
 - Your colleague controls only the app you chose, on a separate virtual screen.
   Your cursor, keyboard focus and clipboard are never touched.
-- You watch what they do live on **workspace 5**, and can take control at any time.
+- You watch what they do live on a **workspace of its own** (the first empty one), and
+  can take control at any time. On their side the session also opens on a new workspace.
 - The app runs in a sandbox that sees **only the folders you pick**, either
   read-only or read-write. With no folders picked, it sees none of your files.
+- You can share an app you already have open. A separate copy of it opens in the
+  shared space, because Hyprland has one cursor and keyboard focus, and controlling
+  your actual window would mean sharing them. Your window stays yours.
 - Both machines run the same thing, so either of you can share or connect.
 
 ## Connecting
@@ -32,13 +36,15 @@ Click the ship in the bar, or use the keyboard:
 |---|---|
 | `Super + Ctrl + S` | Share an app, or manage the running session |
 | `Super + Ctrl + J` | Connect to a colleague |
-| `Super + Ctrl + 5` | Take control / go back to view only, on your workspace-5 view |
+| `Super + Ctrl + G` | Take control / go back to view only, on your live view |
 
 From a terminal:
 
 ```
 share                                   # pick an app and folders from menus
+share open                              # share a copy of one of your open apps
 share start --rw ~/Work/projX -- code   # share a command directly
+share focus                             # jump to your live view
 share status | stop
 share connect [CODE-or-ID]
 share password                          # set the access password
@@ -67,7 +73,7 @@ also delete your ID and keys).
  vncviewer ─► collabd connect ══TLS:5900══► collabd ─► wayvnc (unix socket)
                                                         └─ headless sway (own seat)
                                                              └─ bubblewrap ─► the app
-                                          your Hyprland, workspace 5: view-only viewer
+                                    your Hyprland, its own workspace: view-only viewer
 ```
 
 - **Discovery:** each `collabd` advertises `_omacollab._tcp` over mDNS (Avahi),
@@ -91,4 +97,6 @@ also delete your ID and keys).
 - Same network only. Machines find each other by mDNS, and nothing goes through
   the internet.
 - Shared apps must support Wayland natively (browsers, Electron, GTK and Qt apps do).
+  Chromium-based browsers skip their first-run screens automatically, because each
+  sandbox starts with a fresh profile.
 - No audio, and the clipboard isn't shared.
