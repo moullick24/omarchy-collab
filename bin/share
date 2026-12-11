@@ -18,6 +18,8 @@
 #                                 shared (your window stays yours)
 #   share focus                   jump to your live view of the shared screen
 #   share stop                    end the session
+#   share open-port               restore previous peer permissions and start hosting
+#   share close-port              block incoming TCP 15900 and stop hosting
 #   share status                  show your ID, the session code and who is connected
 #   share control | watch         your live view: take control / view only
 #   share toggle-control          switch between the two
@@ -36,7 +38,11 @@ die() { echo "share: $*" >&2; notify-send -u critical "Collab" "$*" 2>/dev/null 
 running() { [[ -f $RUN/pid ]] && kill -0 "$(cat "$RUN/pid")" 2>/dev/null; }
 bar_refresh() { omarchy-shell -q mm.collab refresh >/dev/null 2>&1 || true; }
 pretty() { sed -E 's/([0-9]{3})/\1 /g; s/ $//' <<<"$1"; }
-ensure_daemon() { systemctl --user is-active -q collabd 2>/dev/null || systemctl --user start collabd 2>/dev/null || true; }
+ensure_daemon() {
+  [[ ! -e $CONF/port-closed ]] && systemctl --user is-enabled --quiet collabd.service ||
+    die "Hosting is closed. Turn on TCP 15900 in the Collab menu first."
+  systemctl --user start collabd.service || die "Could not start Collab."
+}
 # Your live view sits on a workspace of its own; jump to wherever that is.
 focus_view() {
   local addr
@@ -76,6 +82,31 @@ cmd_stop() {
   kill -TERM "$(cat "$RUN/pid")"
   for _ in $(seq 50); do running || break; sleep 0.1; done
   echo "Sharing stopped."
+}
+
+port_firewall() {
+  local reason=$1
+  shift
+  local ufw_cmd=(/usr/bin/ufw "$@" deny in 15900/tcp comment collab-closed)
+  omarchy-shell -q omarchy.polkit expect "${ufw_cmd[@]}" "$reason" || true
+  pkexec "${ufw_cmd[@]}" || die "The firewall change was canceled or failed."
+}
+
+cmd_open_port() {
+  # Remove only the tagged block. The existing peer allowlist still applies.
+  port_firewall "Restore your existing Collab permissions on TCP 15900" delete
+  rm -f "$CONF/port-closed"
+  systemctl --user enable --now collabd.service || die "Could not start the Collab service."
+}
+
+cmd_close_port() {
+  mkdir -p "$CONF"
+  port_firewall "Block incoming Collab connections on TCP 15900 and stop sharing" prepend
+  touch "$CONF/port-closed"
+  systemctl --user disable --now collabd.service || die "Firewall rule added, but stopping the Collab service failed."
+  cmd_stop
+  running && die "Collab stopped listening, but the sharing session is still shutting down."
+  notify-send "Collab" "Hosting stopped. TCP 15900 is closed."
 }
 
 cmd_viewer() {
@@ -182,6 +213,7 @@ cmd_start() {
     esac
   done
   (($#)) || die "usage: share start [--rw DIR] [--ro DIR] [--size WxH] -- COMMAND..."
+  ensure_daemon
   clear_stale
   running && die "already sharing — run 'share stop' first"
   command -v "$1" >/dev/null || die "command not found: $1"
@@ -202,7 +234,6 @@ cmd_start() {
   for _ in $(seq 100); do [[ -f $RUN/info || -f $RUN/failed ]] && break; sleep 0.1; done
   [[ -f $RUN/failed ]] && die "could not start: $(cat "$RUN/failed")"
   [[ -f $RUN/info ]] || die "timed out starting (see $RUN/supervisor.log)"
-  ensure_daemon
   cat "$RUN/info"
   bar_refresh
   printf '%s' "$code" | wl-copy 2>/dev/null || true
@@ -322,6 +353,13 @@ case ${1:-pick} in
   open) cmd_open ;;
   focus) focus_view ;;
   stop) cmd_stop ;;
+  close-port) cmd_close_port ;;
+  open-port) cmd_open_port ;;
+  port-status)
+    [[ ! -e $CONF/port-closed ]] || exit 1
+    systemctl --user is-active --quiet collabd.service || exit 1
+    listeners=$(ss -H -ltn 'sport = :15900') || exit 2
+    [[ -n $listeners ]] ;;
   status) cmd_status ;;
   control) cmd_viewer control ;;
   watch) cmd_viewer watch ;;

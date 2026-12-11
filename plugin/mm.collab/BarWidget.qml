@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls as Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
@@ -30,6 +31,7 @@ BarWidget {
   property string peers: ""
   property string myId: ""
   property bool passwordAccess: false
+  property int portStatus: -1
   property bool popupOpen: false
 
   function close() { popupOpen = false }
@@ -37,6 +39,7 @@ BarWidget {
   function share(args) { run(shareCmd + (args ? " " + args : "")) }
 
   function refresh() {
+    if (!portChange.running) portCheck.running = true
     infoFile.reload()
     modeFile.reload()
     peersFile.reload()
@@ -142,6 +145,26 @@ BarWidget {
     target: "mm.collab"
     function refresh(): void { root.refresh() }
     function toggle(): void { root.refresh(); root.popupOpen = !root.popupOpen }
+  }
+
+  Process {
+    id: portCheck
+    command: [root.shareCmd, "port-status"]
+    onExited: function(code, status) {
+      root.portStatus = status === 0 && (code === 0 || code === 1) ? code : -1
+    }
+  }
+
+  Process {
+    id: portChange
+    onExited: portCheck.running = true
+  }
+
+  Timer {
+    interval: 2500
+    running: root.popupOpen && !portChange.running
+    repeat: true
+    onTriggered: portCheck.running = true
   }
 
   Component.onCompleted: refresh()
@@ -266,6 +289,48 @@ BarWidget {
       MenuRow { visible: !root.sharing; text: strings.t("allowPassword"); action: "access"; checked: root.passwordAccess; keepOpen: true }
       MenuRow { visible: !root.sharing; text: strings.t("setPassword"); action: "password" }
       MenuRow { visible: !root.sharing; text: strings.t("copyId"); action: "copyId" }
+      Controls.CheckBox {
+        id: hostingSwitch
+        width: parent.width
+        implicitHeight: Style.spacing.controlHeight
+        leftPadding: Style.spacing.controlPaddingX
+        rightPadding: Style.spacing.controlPaddingX
+        checked: root.portStatus === 0
+        nextCheckState: function() { return checkState }
+        enabled: !portChange.running && root.portStatus >= 0
+        text: strings.t(portChange.running ? "portChanging" : root.portStatus < 0
+                        ? "portUnknown" : checked ? "portOpen" : "portClosed")
+        background: Rectangle {
+          color: hostingSwitch.hovered || hostingSwitch.visualFocus ? Style.hoverFill : "transparent"
+          radius: Style.cornerRadius
+        }
+        contentItem: Label {
+          text: hostingSwitch.text
+          verticalAlignment: Text.AlignVCenter
+          rightPadding: hostingSwitch.indicator.width + Style.space(8)
+        }
+        indicator: Rectangle {
+          anchors.right: parent.right
+          anchors.rightMargin: hostingSwitch.rightPadding
+          anchors.verticalCenter: parent.verticalCenter
+          width: Style.space(42)
+          height: Style.space(22)
+          radius: height / 2
+          color: hostingSwitch.checked ? "#23834a" : "#575b67"
+          Rectangle {
+            height: parent.height - Style.space(6)
+            width: height
+            radius: height / 2
+            anchors.verticalCenter: parent.verticalCenter
+            x: hostingSwitch.checked ? parent.width - width - Style.space(3) : Style.space(3)
+            color: "white"
+          }
+        }
+        onClicked: {
+          portChange.command = [root.shareCmd, checked ? "close-port" : "open-port"]
+          portChange.running = true
+        }
+      }
     }
   }
 }

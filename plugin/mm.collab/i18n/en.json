@@ -18,6 +18,10 @@
   "takeControl": "Take control",
   "copyCode": "Copy session code",
   "stop": "Stop sharing",
+  "portOpen": "TCP 15900 · Open",
+  "portClosed": "TCP 15900 · Closed",
+  "portChanging": "TCP 15900 · Updating…",
+  "portUnknown": "TCP 15900 · Checking…",
   "tooltipIdle": "Collab — ID %1",
   "tooltipSharing": "Collab: sharing %1 — code %2"
 }
