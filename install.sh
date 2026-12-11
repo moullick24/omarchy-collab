@@ -8,7 +8,7 @@ BIN="$HOME/.local/bin"
 PLUGIN="$HOME/.config/omarchy/plugins/mm.collab"
 HYPR="$HOME/.config/hypr"
 UNIT_DIR="$HOME/.config/systemd/user"
-PORT=5900
+PORT=15900
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 command -v omarchy >/dev/null || { echo "Collab needs Omarchy (Hyprland + the Omarchy shell)." >&2; exit 1; }

@@ -62,7 +62,7 @@ git clone <this repo> ~/Work/collab
 
 The installer adds `wayvnc` and `tigervnc` if they're missing, links `share` and
 `collabd` into `~/.local/bin`, and installs the bar plugin, the Hyprland snippet and
-the `collabd` user service. It also opens TCP port 5900 in ufw to your LAN subnet
+the `collabd` user service. It also opens TCP port 15900 in ufw to your LAN subnet
 only. Run it again to update, or run `uninstall.sh` to remove it (add `--purge` to
 also delete your ID and keys).
 
@@ -70,7 +70,7 @@ also delete your ID and keys).
 
 ```
  colleague                                   you
- vncviewer ─► collabd connect ══TLS:5900══► collabd ─► wayvnc (unix socket)
+ vncviewer ─► collabd connect ══TLS:15900══► collabd ─► wayvnc (unix socket)
                                                         └─ headless sway (own seat)
                                                              └─ bubblewrap ─► the app
                                     your Hyprland, its own workspace: view-only viewer
@@ -80,7 +80,7 @@ also delete your ID and keys).
   with only its ID in the record. The client finds an ID directly, and finds a
   session code by asking each Collab machine on the LAN whether it holds that code.
   If mDNS finds nothing (some office Wi-Fi blocks multicast between clients), it
-  checks port 5900 on every address in the local subnet (/20 or smaller), which takes
+  checks port 15900 on every address in the local subnet (/20 or smaller), which takes
   a few seconds.
 - **Transport:** one TLS 1.3 connection carries the request and then the VNC stream
   itself, so wayvnc only ever listens on private unix sockets. The client trusts a

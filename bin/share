@@ -24,6 +24,7 @@
 #   share connect [CODE]          connect to a colleague's session code or ID
 #   share password                set the password for ID + password access
 #   share access on|off|toggle    allow or refuse ID + password access
+#   share doctor                  check why connecting fails
 set -euo pipefail
 
 DATA="$HOME/.local/share/collab"
@@ -329,7 +330,8 @@ case ${1:-pick} in
   password) exec "$COLLABD" set-password ;;
   access) exec "$COLLABD" unattended "${2:-toggle}" ;;
   id) exec "$COLLABD" id ;;
+  doctor) exec "$COLLABD" doctor ;;
   _run) cmd_run ;;
-  -h | --help | help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h | --help | help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command: $1 (see share --help)" ;;
 esac

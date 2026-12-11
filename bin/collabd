@@ -7,6 +7,7 @@
   collabd unattended on|off allow or refuse ID + password access
   collabd id                print this machine's ID
   collabd status            print ID, access mode and connected peers
+  collabd doctor            check why connecting fails (service, port, firewall, mDNS)
 
 How it fits together
   * Every machine has a permanent 9-digit ID; every sharing session (`share`)
@@ -14,7 +15,7 @@ How it fits together
     mDNS with only the ID in its TXT record.
   * The client finds the peer by ID from mDNS, or asks each Collab peer on the
     LAN whether it currently holds the session code (a "probe").
-  * One TLS connection on port 5900 carries the request and then, once
+  * One TLS connection on port 15900 carries the request and then, once
     allowed, the VNC stream itself, piped to wayvnc's private unix socket.
     The server certificate is pinned on first use, per peer ID.
   * A session code or an ID without a password asks the sharer to accept.
@@ -37,7 +38,7 @@ import sys
 import time
 from pathlib import Path
 
-PORT = 5900
+PORT = 15900
 SERVICE = "_omacollab._tcp"
 HOME = Path.home()
 DATA = HOME / ".local/share/collab"
@@ -145,7 +146,7 @@ def ask_secret(title, desc, prompt="Password"):
 
 def menu_input(prompt):
     try:
-        return subprocess.run(["omarchy-menu-input", prompt], capture_output=True,
+        return subprocess.run(["omarchy-menu-input", prompt, "--width", "640"], capture_output=True,
                               text=True, timeout=300).stdout.strip()
     except subprocess.TimeoutExpired:
         return ""
@@ -481,7 +482,7 @@ def local_hosts():
 
 async def scan(code):
     """Fallback when mDNS finds nothing (networks that block multicast between
-    clients): try port 5900 on every local address, then probe what answers."""
+    clients): try port 15900 on every local address, then probe what answers."""
     hosts = local_hosts()
     sem = asyncio.Semaphore(512)
 
@@ -494,13 +495,20 @@ async def scan(code):
             except (OSError, asyncio.TimeoutError):
                 return None
 
-    for ip in [ip for ip in await asyncio.gather(*map(open_port, hosts)) if ip]:
+    return await first_match([ip for ip in await asyncio.gather(*map(open_port, hosts)) if ip], code)
+
+
+async def first_match(ips, code, ids=None):
+    """Probe these machines at once; the first that holds the code wins."""
+    async def one(ip):
         try:
-            match, pid = await probe(ip, "", code)
-            if match:
-                return ip, pid
+            match, pid = await probe(ip, (ids or {}).get(ip, ""), code, timeout=4)
+            return (ip, pid) if match else None
         except (OSError, asyncio.TimeoutError, ssl.SSLError, ValueError):
-            continue
+            return None
+    for hit in await asyncio.gather(*map(one, ips)):
+        if hit:
+            return hit
     return None, None
 
 
@@ -509,19 +517,15 @@ async def find(code):
     for ip, pid in peers:
         if pid == code:
             return ip, pid
-    for ip, pid in peers:
-        try:
-            match, pid = await probe(ip, pid, code)
-            if match:
-                return ip, pid
-        except (OSError, asyncio.TimeoutError, ssl.SSLError, ValueError):
-            continue
+    ip, pid = await first_match([ip for ip, _ in peers], code, {ip: p for ip, p in peers})
+    if ip:
+        return ip, pid
     notify("Collab", f"Searching the network for {pretty(code)}…", timeout=8000)
     return await scan(code)
 
 
 async def connect(code):
-    code = digits(code) or digits(menu_input("Collab: enter the 6-digit code or 9-digit ID"))
+    code = digits(code) or digits(menu_input("Collab: session code (6 digits) or their ID (9 digits)"))
     if len(code) not in (6, 9):
         if code:
             notify("Collab", "Enter a 6-digit session code or a 9-digit ID", "critical")
@@ -529,7 +533,7 @@ async def connect(code):
     ip, pid = await find(code)
     if not ip:
         notify("Collab", f"Couldn't find {pretty(code)} on this network. Check they are sharing, "
-               "and that their firewall allows TCP 5900 (install.sh adds it).", "critical")
+               "and that their firewall allows TCP 15900 (install.sh adds it).", "critical")
         return 1
 
     req = {"op": "connect", "code": code, "name": peer_name()}
@@ -592,6 +596,35 @@ def cmd_status():
     return 0
 
 
+def cmd_doctor():
+    """What a colleague runs when connecting fails: each check, OK or what to fix."""
+    ok = lambda good, text, fix="": print(("  OK   " if good else "  FIX  ") + text
+                                          + ("" if good or not fix else f"\n         -> {fix}"))
+    print(f"Collab doctor — this machine's ID is {pretty(my_id())}\n")
+    active = subprocess.run(["systemctl", "--user", "is-active", "collabd"],
+                            capture_output=True, text=True).stdout.strip() == "active"
+    ok(active, "collabd service running", "systemctl --user restart collabd; journalctl --user -u collabd -n 20")
+    listening = f":{PORT} " in subprocess.run(["ss", "-ltnH"], capture_output=True, text=True).stdout
+    holder = subprocess.run(["ss", "-ltnpH", f"sport = :{PORT}"], capture_output=True, text=True).stdout.strip()
+    ok(listening and active, f"listening on TCP {PORT}",
+       f"something else holds port {PORT}: {holder}" if listening else "see the service log above")
+    avahi = subprocess.run(["systemctl", "is-active", "avahi-daemon"], capture_output=True, text=True).stdout.strip()
+    ok(avahi == "active", "avahi-daemon (mDNS) running", "sudo systemctl enable --now avahi-daemon")
+    ufw = subprocess.run(["systemctl", "is-active", "ufw"], capture_output=True, text=True).stdout.strip() == "active"
+    try:
+        rules = Path("/etc/ufw/user.rules").read_text()
+    except OSError:
+        rules = ""
+    ok(not ufw or f"--dport {PORT}" in rules, f"firewall allows TCP {PORT}" if ufw else "firewall (ufw) is off",
+       f"sudo ufw allow from <your LAN, e.g. 10.50.64.0/20> to any port {PORT} proto tcp comment collab")
+    peers = discover()
+    print(f"\n  Collab machines visible over mDNS: "
+          + (", ".join(f"{pretty(p)} at {ip}" for ip, p in peers) or "none (the scan fallback still works)"))
+    sess = session()
+    print(f"  Sharing now: {'code ' + pretty(sess['code']) + ' (' + sess.get('sharing', '') + ')' if sess else 'no'}")
+    return 0
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else "status"
     if cmd == "daemon":
@@ -607,6 +640,8 @@ def main(argv):
         print(pretty(my_id()))
     elif cmd == "status":
         return cmd_status()
+    elif cmd == "doctor":
+        return cmd_doctor()
     else:
         print(__doc__.split("\n\n")[0] + "\n" + __doc__.split("\n\n")[1], file=sys.stderr)
         return 2
