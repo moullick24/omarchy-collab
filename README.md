@@ -73,6 +73,9 @@ also delete your ID and keys).
 - **Discovery:** each `collabd` advertises `_omacollab._tcp` over mDNS (Avahi),
   with only its ID in the record. The client finds an ID directly, and finds a
   session code by asking each Collab machine on the LAN whether it holds that code.
+  If mDNS finds nothing (some office Wi-Fi blocks multicast between clients), it
+  checks port 5900 on every address in the local subnet (/20 or smaller), which takes
+  a few seconds.
 - **Transport:** one TLS 1.3 connection carries the request and then the VNC stream
   itself, so wayvnc only ever listens on private unix sockets. The client trusts a
   machine's certificate the first time it connects (pinned per ID in

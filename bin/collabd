@@ -431,6 +431,57 @@ async def request(ip, peer_id, obj, timeout):
     return json.loads(line[:MAX_LINE] or b"{}"), reader, writer, fp
 
 
+async def probe(ip, peer_id, code, timeout=5):
+    """Ask one machine whether it holds this ID or session code: (match, its ID)."""
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_connection(ip, PORT, ssl=client_ctx()), timeout)
+    try:
+        writer.write((json.dumps({"op": "probe", "code": code}) + "\n").encode())
+        await writer.drain()
+        resp = json.loads((await asyncio.wait_for(reader.readline(), timeout))[:MAX_LINE] or b"{}")
+        return bool(resp.get("match")), digits(resp.get("id")) or peer_id
+    finally:
+        writer.close()
+
+
+def local_hosts():
+    """Every other address on this machine's LANs (networks of /20 or smaller)."""
+    import ipaddress
+    out = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"],
+                         capture_output=True, text=True).stdout
+    hosts = []
+    for m in re.finditer(r"inet (\d+\.\d+\.\d+\.\d+/\d+)", out):
+        iface = ipaddress.ip_interface(m.group(1))
+        if iface.network.prefixlen >= 20:
+            hosts += [str(h) for h in iface.network.hosts() if h != iface.ip]
+    return hosts
+
+
+async def scan(code):
+    """Fallback when mDNS finds nothing (networks that block multicast between
+    clients): try port 5900 on every local address, then probe what answers."""
+    hosts = local_hosts()
+    sem = asyncio.Semaphore(512)
+
+    async def open_port(ip):
+        async with sem:
+            try:
+                _, w = await asyncio.wait_for(asyncio.open_connection(ip, PORT), 0.8)
+                w.close()
+                return ip
+            except (OSError, asyncio.TimeoutError):
+                return None
+
+    for ip in [ip for ip in await asyncio.gather(*map(open_port, hosts)) if ip]:
+        try:
+            match, pid = await probe(ip, "", code)
+            if match:
+                return ip, pid
+        except (OSError, asyncio.TimeoutError, ssl.SSLError, ValueError):
+            continue
+    return None, None
+
+
 async def find(code):
     peers = discover()
     for ip, pid in peers:
@@ -438,13 +489,13 @@ async def find(code):
             return ip, pid
     for ip, pid in peers:
         try:
-            resp, _, w, _ = await request(ip, pid, {"op": "probe", "code": code}, 5)
-            w.close()
-            if resp.get("match"):
+            match, pid = await probe(ip, pid, code)
+            if match:
                 return ip, pid
         except (OSError, asyncio.TimeoutError, ssl.SSLError, ValueError):
             continue
-    return None, None
+    notify("Collab", f"Searching the network for {pretty(code)}…", timeout=8000)
+    return await scan(code)
 
 
 async def connect(code):
@@ -455,7 +506,8 @@ async def connect(code):
         return 1
     ip, pid = await find(code)
     if not ip:
-        notify("Collab", f"Nobody on this network has code {pretty(code)}", "critical")
+        notify("Collab", f"Couldn't find {pretty(code)} on this network. Check they are sharing, "
+               "and that their firewall allows TCP 5900 (install.sh adds it).", "critical")
         return 1
 
     req = {"op": "connect", "code": code, "name": peer_name()}
