@@ -53,6 +53,11 @@ share access on|off
 
 ## Install
 
+The **TCP 15900** switch in the Collab menu shows whether hosting is open or
+closed. Turning it off asks for your administrator password, ends the current
+share, disables hosting at login, and blocks incoming connections. Turning it on
+starts hosting again with your existing firewall permissions.
+
 On each Omarchy machine:
 
 ```
