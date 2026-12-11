@@ -16,7 +16,14 @@ command -v omarchy >/dev/null || { echo "Collab needs Omarchy (Hyprland + the Om
 say "Packages"
 need=()
 for p in wayvnc tigervnc sway bubblewrap avahi openssl python; do pacman -Qq "$p" >/dev/null 2>&1 || need+=("$p"); done
-((${#need[@]})) && omarchy pkg add "${need[@]}" || echo "    all present"
+if ((${#need[@]})); then
+  echo "    Installing ${need[*]} and their dependencies."
+  echo "    If sudo asks for your password, type it in this terminal and press Enter. Typing stays hidden."
+  omarchy pkg add "${need[@]}"
+else
+  echo "    all present"
+fi
+say "Avahi service"
 systemctl is-active -q avahi-daemon || sudo systemctl enable --now avahi-daemon
 
 say "Commands -> $BIN"
